@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // NOTE: the Email Routing rule binds to a Worker by *name*. This must match the
+  // name of the Worker that currently receives mail, or the first deploy creates a
+  // second, unbound Worker.
+  "name": "mail-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    // Binding name `DB` is kept from the original worker. Replace the id with the
+    // existing namespace id so blocklist/counters/failed emails carry over.
+    { "binding": "DB", "id": "00000000000000000000000000000000" }
+  ],
+  "vars": {
+    "WORKER_URL": "https://api.vmd1.dev/v1/mail",
+    "NTFY_BASE": "https://ntfy.vmd1.dev"
+  }
+  // Add once the route is ready to move to this Worker:
+  // "routes": [{ "pattern": "api.vmd1.dev/v1/mail*", "zone_name": "vmd1.dev" }]
+  //
+  // Secrets (wrangler secret put): ADMIN_SECRET, ADMIN_PASSWORD, API_TOKEN,
+  // DEFAULT_EMAIL, LAST_RESORT_EMAIL
+}

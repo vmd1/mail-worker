@@ -1,0 +1,5 @@
+ADMIN_SECRET=change-me-long-random
+ADMIN_PASSWORD=change-me
+API_TOKEN=change-me-long-random
+DEFAULT_EMAIL=you@example.com
+LAST_RESORT_EMAIL=backup@example.com

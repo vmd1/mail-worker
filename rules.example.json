@@ -1,0 +1,22 @@
+{
+  "addressMap": { "me": "me@example.com", "backup": "backup@example.org" },
+  "rules": [
+    {
+      "id": "school",
+      "name": "School mail to family",
+      "enabled": true,
+      "stop": false,
+      "match": { "recipient": { "type": "glob", "value": "*.sf.edu@example.dev" } },
+      "forward": ["me@example.com", "family@example.org"],
+      "ntfy": []
+    }
+  ],
+  "internal": {
+    "enabled": true,
+    "prefix": "internal",
+    "kinds": ["fwds", "cc", "bcc"],
+    "ownSenders": ["me@example.com", "me@work.example.net"],
+    "inbox": "me@example.com",
+    "auth": "if-present"
+  }
+}
