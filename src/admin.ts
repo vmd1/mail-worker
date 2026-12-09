@@ -25,10 +25,6 @@ const redirect = (base: string, page: string, msg?: string, error = false) =>
   });
 
 const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
-const matcherField = (name: string, m?: Matcher) =>
-  `<select name="${name}_type">${["exact", "glob", "regex"].map((t) => `<option${m?.type === t ? " selected" : ""}>${t}</option>`).join("")}</select>
-   <input name="${name}_value" value="${h(m?.value ?? "")}" size="40" placeholder="${name}">`;
-
 function parseMatcher(form: FormData, name: string): Matcher | undefined {
   const value = String(form.get(`${name}_value`) ?? "").trim();
   return value ? { type: String(form.get(`${name}_type`)) as Matcher["type"], value } : undefined;
@@ -70,107 +66,141 @@ export async function handleAdmin(request: Request, env: Env, path: string, base
       ? { msg: url.searchParams.get("err")!, error: true }
       : undefined;
   const page = await renderPage(path, url, env, base, session);
-  return page ? html(layout(page.title, base, page.body + postForm(`${base}/admin/logout`, session.csrf, "<button>Log out</button>"), flash)) : new Response("Not found", { status: 404 });
+  return page
+    ? html(layout(page.title, base, page.body, flash, { path, csrf: session.csrf, lead: page.lead }))
+    : new Response("Not found", { status: 404 });
 }
 
-async function renderPage(path: string, url: URL, env: Env, base: string, s: Session): Promise<{ title: string; body: string } | null> {
+const OUTCOME: Record<string, { label: string; cls: "ok" | "bad" | "warn" }> = {
+  forwarded: { label: "Delivered", cls: "ok" },
+  fallback: { label: "Used fallback", cls: "warn" },
+  rejected: { label: "Rejected", cls: "bad" },
+  failed: { label: "Failed", cls: "bad" },
+};
+
+const fmtTime = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : `${d.toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`;
+};
+const empty = (cols: number, text: string) => `<tr><td colspan="${cols}" class="empty">${text}</td></tr>`;
+const table = (head: string[], rows: string) =>
+  `<div class="panel flush"><div class="scroll"><table><thead><tr>${head.map((x) => `<th>${x}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+const hidden = (name: string, value: string) => `<input type="hidden" name="${name}" value="${h(value)}">`;
+const field = (label: string, control: string, hint?: string) =>
+  `<div class="field"><span>${label}${hint ? ` <small>${hint}</small>` : ""}</span>${control}</div>`;
+const check = (name: string, label: string, on: boolean) => `<label><input type="checkbox" name="${name}"${on ? " checked" : ""}>${label}</label>`;
+
+type Page = { title: string; body: string; lead?: string };
+
+async function renderPage(path: string, url: URL, env: Env, base: string, s: Session): Promise<Page | null> {
   const cfg = await loadConfig(env.DB, { fresh: true });
   const f = (action: string, inner: string, inline = false) => postForm(`${base}/admin/${action}`, s.csrf, inner, { inline });
+  const btn = (action: string, fields: Record<string, string>, label: string, cls = "ghost") =>
+    f(action, `${Object.entries(fields).map(([k, v]) => hidden(k, v)).join("")}<button class="${cls}">${label}</button>`, true);
 
   switch (path) {
     case "/admin/activity": {
       const logs = await listLogs(env.DB, 100);
       const rows = logs
-        .map(
-          (l) => `<tr><td>${h(l.at.slice(0, 19).replace("T", " "))}</td><td>${h(l.outcome)}</td><td>${h(l.sender)}</td><td>${h(l.recipient)}</td>
-<td>${h(l.subject)}</td><td>${h(l.rule ?? "")}</td><td>${h(l.targets.join(", "))}${l.reason ? `<br><span class="muted">${h(l.reason)}</span>` : ""}</td>
-<td>${l.outcome !== "rejected" ? f("blocklist/add", `<input type="hidden" name="target" value="${h(l.sender)}"><input type="hidden" name="reason" value="Blocked from activity"><button class="danger">block</button>`, true) : ""}</td></tr>`,
-        )
+        .map((l) => {
+          const o = OUTCOME[l.outcome] ?? { label: l.outcome, cls: "warn" as const };
+          const detail = l.reason ? `<div class="muted small">${h(l.reason)}</div>` : l.targets.length ? `<div class="muted small">to ${h(l.targets.join(", "))}</div>` : "";
+          return `<tr class="${o.cls}"><td class="nowrap muted small">${h(fmtTime(l.at))}</td>
+<td><div class="route"><i></i><span>${h(l.sender)}</span><span class="to">${h(l.recipient)}</span><i></i></div></td>
+<td class="subj">${h(l.subject) || '<span class="muted">(no subject)</span>'}${l.rule ? `<div class="muted small">rule: ${h(l.rule)}</div>` : ""}</td>
+<td><span class="chip ${o.cls}">${o.label}</span>${detail}</td>
+<td>${l.outcome !== "rejected" ? btn("blocklist/add", { target: l.sender, reason: "Blocked from activity" }, "Block sender", "ghost danger") : ""}</td></tr>`;
+        })
         .join("");
       return {
-        title: "Activity (last 14 days)",
-        body: `<table><tr><th>time (UTC)</th><th>outcome</th><th>from</th><th>to</th><th>subject</th><th>rule</th><th>targets</th><th></th></tr>${rows || '<tr><td colspan="8" class="muted">No activity yet.</td></tr>'}</table>`,
+        title: "Activity",
+        lead: "Every message from the last 14 days, newest first. Times are UTC.",
+        body: table(["Time", "From and to", "Subject", "Result", ""], rows || empty(5, "No mail yet. Send a message to one of your addresses and it will show up here.")),
       };
     }
     case "/admin/rules": {
       const rows = cfg.rules
         .map(
-          (r, i) => `<tr><td>${i + 1}</td><td><a href="${base}/admin/rules/edit?id=${encodeURIComponent(r.id)}">${h(r.name)}</a></td>
-<td>${h(r.match.recipient.type)}: ${h(r.match.recipient.value)}</td><td>${h(r.reject ? `reject: ${r.reject}` : r.forward.join(", "))}</td><td>${r.enabled ? "on" : "off"}</td>
-<td>${f("rules/toggle", `<input type="hidden" name="id" value="${h(r.id)}"><button>${r.enabled ? "disable" : "enable"}</button>`, true)}
-${f("rules/move", `<input type="hidden" name="id" value="${h(r.id)}"><input type="hidden" name="dir" value="up"><button>↑</button>`, true)}
-${f("rules/move", `<input type="hidden" name="id" value="${h(r.id)}"><input type="hidden" name="dir" value="down"><button>↓</button>`, true)}
-${f("rules/delete", `<input type="hidden" name="id" value="${h(r.id)}"><button class="danger">delete</button>`, true)}</td></tr>`,
+          (r, i) => `<tr><td class="muted">${i + 1}</td><td><a href="${base}/admin/rules/edit?id=${encodeURIComponent(r.id)}"><b>${h(r.name)}</b></a></td>
+<td><code>${h(r.match.recipient.value)}</code> <span class="muted small">${h(r.match.recipient.type)}</span></td>
+<td>${r.reject ? `<span class="chip bad">Reject</span> <span class="muted small">${h(r.reject)}</span>` : h(r.forward.join(", ")) || '<span class="muted">no targets</span>'}</td>
+<td><span class="chip ${r.enabled ? "ok" : "off"}">${r.enabled ? "On" : "Off"}</span></td>
+<td><div class="actions">${btn("rules/toggle", { id: r.id }, r.enabled ? "Turn off" : "Turn on")}${btn("rules/move", { id: r.id, dir: "up" }, "Move up")}${btn("rules/move", { id: r.id, dir: "down" }, "Move down")}${btn("rules/delete", { id: r.id }, "Delete", "ghost danger")}</div></td></tr>`,
         )
         .join("");
       return {
         title: "Rules",
-        body: `<p class="muted">Evaluated top to bottom. All matching rules add their targets unless one rejects or has "stop".</p>
-<table><tr><th>#</th><th>name</th><th>recipient</th><th>action</th><th></th><th></th></tr>${rows}</table><p><a href="${base}/admin/rules/edit">+ new rule</a></p>`,
+        lead: 'Checked from top to bottom. Every matching rule adds its targets, until one rejects the message or is set to stop.',
+        body: `<p><a class="btn primary" href="${base}/admin/rules/edit">New rule</a></p>${table(["#", "Name", "Matches", "Does", "", ""], rows || empty(6, "No rules yet. Mail goes to your default address."))}`,
       };
     }
     case "/admin/rules/edit": {
-      const id = url.searchParams.get("id");
-      const r = cfg.rules.find((x) => x.id === id);
+      const r = cfg.rules.find((x) => x.id === url.searchParams.get("id"));
+      const matcher = (name: string, m: Matcher | undefined, label: string, hint?: string) =>
+        field(label, `<div class="pair"><select name="${name}_type" aria-label="${label} match type">${["exact", "glob", "regex"].map((t) => `<option${m?.type === t ? " selected" : ""}>${t}</option>`).join("")}</select>
+<input name="${name}_value" aria-label="${label}" value="${h(m?.value ?? "")}"${name === "recipient" ? " required" : ""}></div>`, hint);
       return {
         title: r ? `Edit rule: ${r.name}` : "New rule",
-        body: f(
+        lead: "Glob uses * as a wildcard, for example <code>*.sf.edu@vmd1.dev</code>. Regex is case-insensitive.",
+        body: `<div class="panel">${f(
           "rules/save",
-          `<input type="hidden" name="id" value="${h(r?.id ?? "")}">
-<div class="row">name <input name="name" value="${h(r?.name ?? "")}" required></div>
-<div class="row"><label><input type="checkbox" name="enabled"${!r || r.enabled ? " checked" : ""}> enabled</label>
-<label><input type="checkbox" name="stop"${r?.stop ? " checked" : ""}> stop after match</label></div>
-<div class="row">recipient ${matcherField("recipient", r?.match.recipient)}</div>
-<div class="row">sender (optional) ${matcherField("sender", r?.match.sender)}</div>
-<div class="row">subject (optional) ${matcherField("subject", r?.match.subject)}</div>
-<div class="row">forward to (comma/space separated)<br><textarea name="forward" rows="2">${h(r?.forward.join(", ") ?? "")}</textarea></div>
-<div class="row">reject with message (leave empty to forward) <input name="reject" value="${h(r?.reject ?? "")}" size="40"></div>
-<div class="row">ntfy topics (without the m- prefix) <input name="ntfy" value="${h(r?.ntfy.join(", ") ?? "")}"></div>
-<button>Save</button>`,
-        ),
+          `${hidden("id", r?.id ?? "")}<div class="fields">
+${field("Name", `<input name="name" value="${h(r?.name ?? "")}" required>`)}
+<div class="checks">${check("enabled", "Rule is on", !r || r.enabled)}${check("stop", "Stop checking later rules after this one", !!r?.stop)}</div>
+${matcher("recipient", r?.match.recipient, "Recipient address")}
+${matcher("sender", r?.match.sender, "Sender", "optional")}
+${matcher("subject", r?.match.subject, "Subject", "optional")}
+${field("Forward to", `<textarea name="forward" rows="2">${h(r?.forward.join(", ") ?? "")}</textarea>`, "separate addresses with commas or spaces")}
+${field("Reject with message", `<input name="reject" value="${h(r?.reject ?? "")}">`, "leave empty to forward instead")}
+${field("Notify ntfy topics", `<input name="ntfy" value="${h(r?.ntfy.join(", ") ?? "")}">`, "without the m- prefix")}
+<div class="bar"><button class="primary">Save rule</button><a href="${base}/admin/rules">Cancel</a></div></div>`,
+        )}</div>`,
       };
     }
     case "/admin/addresses": {
       const lines = Object.entries(cfg.addressMap).map(([k, v]) => `${k} = ${v}`).join("\n");
       return {
         title: "Address map",
-        body: `<p class="muted">Codes used in <code>+fwd.&lt;code&gt;</code>. One <code>code = address</code> per line.</p>${f("addresses/save", `<textarea name="map" rows="12">${h(lines)}</textarea><br><button>Save</button>`)}`,
+        lead: "Short codes you can use in an alias, like <code>name+fwd.1009@</code>. One <code>code = address</code> per line.",
+        body: `<div class="panel">${f("addresses/save", `<div class="fields">${field("Codes", `<textarea name="map" rows="12">${h(lines)}</textarea>`)}<div><button class="primary">Save address map</button></div></div>`)}</div>`,
       };
     }
     case "/admin/internal": {
       const i = cfg.internal;
       return {
         title: "Internal addresses",
-        body: `<p class="muted">${h(i.prefix)}.&lt;kind&gt;@ bypasses blocklist, expiry and limits and delivers to your inbox with a Gmail plus-tag (<code>${h(i.inbox.split("@")[0] ?? "")}+internal-&lt;kind&gt;@…</code>) so a Gmail filter on <code>deliveredto:</code> can mark it important. Only senders in the list below may use it.</p>
-${f(
-  "internal/save",
-  `<div class="row"><label><input type="checkbox" name="enabled"${i.enabled ? " checked" : ""}> enabled</label></div>
-<div class="row">prefix <input name="prefix" value="${h(i.prefix)}"> kinds <input name="kinds" value="${h(i.kinds.join(", "))}"></div>
-<div class="row">your inbox <input name="inbox" value="${h(i.inbox)}" size="40"></div>
-<div class="row">sender authentication <select name="auth">${["off", "if-present", "strict"].map((a) => `<option${i.auth === a ? " selected" : ""}>${a}</option>`).join("")}</select></div>
-<div class="row">own senders (one per line)<br><textarea name="ownSenders" rows="5">${h(i.ownSenders.join("\n"))}</textarea></div><button>Save</button>`,
-)}`,
+        lead: `Mail to <code>${h(i.prefix)}.&lt;kind&gt;@</code> skips the blocklist, expiry and limits, and lands in your inbox as <code>${h(i.inbox.split("@")[0] ?? "")}+internal-&lt;kind&gt;@…</code>. Match that address in a Gmail filter to mark it important. Only the senders listed here can use it.`,
+        body: `<div class="panel">${f(
+          "internal/save",
+          `<div class="fields"><div class="checks">${check("enabled", "Internal addresses are on", i.enabled)}</div>
+${field("Prefix", `<input name="prefix" value="${h(i.prefix)}">`)}
+${field("Kinds", `<input name="kinds" value="${h(i.kinds.join(", "))}">`, "for example fwds, cc, bcc")}
+${field("Your inbox", `<input name="inbox" value="${h(i.inbox)}">`)}
+${field("Check sender authentication", `<select name="auth">${[["off", "off"], ["if-present", "if-present"], ["strict", "strict"]].map(([v]) => `<option${i.auth === v ? " selected" : ""}>${v}</option>`).join("")}</select>`, "if-present rejects only when the check fails")}
+${field("Your sending addresses", `<textarea name="ownSenders" rows="5">${h(i.ownSenders.join("\n"))}</textarea>`, "one per line")}
+<div><button class="primary">Save settings</button></div></div>`,
+        )}</div>`,
       };
     }
     case "/admin/blocklist": {
       const blocks = await listBlocks(env.DB);
       const rows = blocks
         .map(
-          (b) => `<tr><td>${h(b.target)}</td><td>${h(b.info.reason)}</td><td>${h(b.info.at.slice(0, 10))}</td><td>${h(b.info.source)}</td>
-<td>${f("blocklist/remove", `<input type="hidden" name="target" value="${h(b.target)}"><button>unblock</button>`, true)}</td></tr>`,
+          (b) => `<tr><td><b>${h(b.target)}</b></td><td>${h(b.info.reason)}</td><td class="nowrap muted small">${h(b.info.at.slice(0, 10))}</td><td class="muted small">${h(b.info.source)}</td>
+<td>${btn("blocklist/remove", { target: b.target }, "Unblock")}</td></tr>`,
         )
         .join("");
       return {
         title: "Blocklist",
-        body: `<table><tr><th>target</th><th>reason</th><th>since</th><th>source</th><th></th></tr>${rows || '<tr><td colspan="5" class="muted">Empty.</td></tr>'}</table>
-${f("blocklist/add", `<div class="row"><input name="target" placeholder="user@x.com, *@x.com or x.com" size="34" required><input name="reason" placeholder="reason" size="30"><button>Block</button></div>`)}
-<p class="muted">A bare domain blocks that domain and its subdomains.</p>`,
+        lead: "Blocked senders are rejected. A bare domain like <code>spam.com</code> also covers its subdomains.",
+        body: `<div class="panel">${f("blocklist/add", `<div class="bar"><input name="target" aria-label="Address or domain" placeholder="user@example.com, *@example.com or example.com" class="grow" required><input name="reason" aria-label="Reason" placeholder="Reason (optional)"><button class="primary">Block</button></div>`)}</div>${table(["Blocked", "Reason", "Since", "Added by", ""], rows || empty(5, "Nothing blocked. Use Block sender on the Activity page, or the unsubscribe link in any forwarded email."))}`,
       };
     }
     case "/admin/aliases": {
       const aliases = await listAliases(env.DB);
       const domain = url.searchParams.get("domain") ?? "vmd1.dev";
       const local = url.searchParams.get("local");
+      const q = (k: string) => h(url.searchParams.get(k) ?? "");
       const generated = local
         ? buildAlias({
             local,
@@ -184,25 +214,23 @@ ${f("blocklist/add", `<div class="row"><input name="target" placeholder="user@x.
         : "";
       const rows = aliases
         .map(
-          (a) => `<tr><td>${h(a.address)}</td><td>${a.uses}</td><td>${a.killed ? "killed" : "live"}</td><td>
-${f("aliases/reset", `<input type="hidden" name="address" value="${h(a.address)}"><button>reset count</button>`, true)}
-${f(a.killed ? "aliases/revive" : "aliases/kill", `<input type="hidden" name="address" value="${h(a.address)}"><button class="${a.killed ? "" : "danger"}">${a.killed ? "revive" : "kill"}</button>`, true)}</td></tr>`,
+          (a) => `<tr><td><code>${h(a.address)}</code></td><td>${a.uses}</td><td><span class="chip ${a.killed ? "bad" : "ok"}">${a.killed ? "Disabled" : "Live"}</span></td>
+<td><div class="actions">${btn("aliases/reset", { address: a.address }, "Reset count")}${a.killed ? btn("aliases/revive", { address: a.address }, "Turn back on") : btn("aliases/kill", { address: a.address }, "Disable", "ghost danger")}</div></td></tr>`,
         )
         .join("");
       const known = Object.keys(cfg.addressMap).join(", ");
       return {
         title: "Aliases",
-        body: `<form method="get" action="${base}/admin/aliases"><div class="row">
-<input name="local" placeholder="local part" value="${h(local ?? "")}" required> @ <input name="domain" value="${h(domain)}">
-<input name="fwd" placeholder="fwd codes (${h(known)})" value="${h(url.searchParams.get("fwd") ?? "")}" size="26">
-<input name="ntfy" placeholder="ntfy topics" size="12" value="${h(url.searchParams.get("ntfy") ?? "")}">
-<input type="date" name="exp" value="${h(url.searchParams.get("exp") ?? "")}">
-<input type="number" min="1" name="max" placeholder="max uses" style="width:6rem" value="${h(url.searchParams.get("max") ?? "")}">
-<input name="only" placeholder="only domain" size="14" value="${h(url.searchParams.get("only") ?? "")}">
-<button>Generate</button></div></form>
-${generated ? `<p>Copy: <input readonly size="${generated.length + 2}" value="${h(generated)}"></p>` : ""}
-<table><tr><th>alias with a use limit or kill switch</th><th>uses</th><th>state</th><th></th></tr>${rows || '<tr><td colspan="4" class="muted">None yet.</td></tr>'}</table>
-${f("aliases/kill", `<div class="row"><input name="address" placeholder="full alias address to kill" size="40" required><button class="danger">Kill</button></div>`)}`,
+        lead: "Build a throwaway address with an expiry, a use limit or a sender restriction, then copy it.",
+        body: `<div class="panel"><form method="get" action="${base}/admin/aliases" class="fields">
+<div class="bar"><div class="field grow"><span>Name</span><input name="local" aria-label="Name" value="${q("local")}" required></div><div class="field"><span>Domain</span><input name="domain" value="${h(domain)}"></div></div>
+<div class="bar"><div class="field"><span>Forward to <small>codes: ${h(known) || "none yet"}</small></span><input name="fwd" value="${q("fwd")}"></div><div class="field"><span>ntfy topics</span><input name="ntfy" value="${q("ntfy")}"></div></div>
+<div class="bar"><div class="field"><span>Expires</span><input type="date" name="exp" value="${q("exp")}"></div><div class="field"><span>Max uses</span><input type="number" min="1" name="max" value="${q("max")}"></div><div class="field"><span>Only from domain</span><input name="only" value="${q("only")}"></div></div>
+<div><button class="primary">Build address</button></div></form>
+${generated ? `<p class="copy"><input readonly aria-label="Generated address" value="${h(generated)}"></p><p class="muted small">Select the address and copy it.</p>` : ""}</div>
+<h2>Aliases with a use limit or kill switch</h2>
+${table(["Address", "Uses", "State", ""], rows || empty(4, "None yet. Aliases appear here after their first use, or when you disable one."))}
+<div class="panel">${f("aliases/kill", `<div class="bar"><input name="address" aria-label="Alias address" class="grow" placeholder="Full alias address to disable" required><button class="danger">Disable alias</button></div>`)}</div>`,
       };
     }
     case "/admin/tester": {
@@ -212,30 +240,36 @@ ${f("aliases/kill", `<div class="row"><input name="address" placeholder="full al
       let result = "";
       if (sender && recipient) {
         const d = await decide(env, cfg, { sender, recipient, subject });
-        result = `<h2>Result (dry run)</h2><pre>${h(
-          [`action:  ${d.action}${d.reason ? ` (${d.reason})` : ""}`, `targets: ${d.targets.join(", ") || "(default address)"}`, `ntfy:    ${d.ntfy.join(", ") || "-"}`, "", ...d.steps.map((x) => `- ${x}`)].join("\n"),
-        )}</pre>`;
+        const verdict = d.action === "reject" ? `<span class="chip bad">Rejected</span> <span class="muted">${h(d.reason ?? "")}</span>` : '<span class="chip ok">Delivered</span>';
+        result = `<h2>Result</h2><div class="panel"><p>${verdict}</p><pre>${h(
+          [`goes to:  ${d.action === "reject" ? "-" : d.targets.join(", ") || "your default address"}`, `ntfy:     ${d.ntfy.join(", ") || "-"}`, "", ...d.steps.map((x) => `- ${x}`)].join("\n"),
+        )}</pre><p class="muted small">Dry run: nothing was sent and no counters changed.</p></div>`;
       }
       return {
         title: "Rule tester",
-        body: `<form method="get" action="${base}/admin/tester"><div class="row"><input name="sender" placeholder="sender" value="${h(sender)}" size="28" required>
-<input name="recipient" placeholder="recipient" value="${h(recipient)}" size="34" required><input name="subject" placeholder="subject" value="${h(subject)}" size="24"><button>Test</button></div></form>${result}`,
+        lead: "See what would happen to a message without sending it.",
+        body: `<div class="panel"><form method="get" action="${base}/admin/tester" class="bar"><input name="sender" aria-label="Sender" placeholder="From address" value="${h(sender)}" required><input name="recipient" aria-label="Recipient" placeholder="To address" value="${h(recipient)}" required><input name="subject" aria-label="Subject" placeholder="Subject (optional)" value="${h(subject)}"><button class="primary">Test</button></form></div>${result}`,
       };
     }
     case "/admin/history": {
       const versions = await listVersions(env.DB);
       const rows = versions
         .map(
-          (v, i) => `<tr><td>v${v.version}</td><td>${h(v.savedAt.slice(0, 19).replace("T", " "))}</td><td>${h(v.note)}</td><td>${v.config.rules.length} rules</td>
-<td>${i === 0 ? '<span class="muted">current</span>' : f("history/rollback", `<input type="hidden" name="version" value="${v.version}"><button>roll back</button>`, true)}</td></tr>`,
+          (v, i) => `<tr><td><b>v${v.version}</b></td><td class="nowrap muted small">${h(fmtTime(v.savedAt))}</td><td>${h(v.note)}</td><td>${v.config.rules.length} rules</td>
+<td>${i === 0 ? '<span class="chip ok">Current</span>' : btn("history/rollback", { version: String(v.version) }, "Restore")}</td></tr>`,
         )
         .join("");
-      return { title: "Config history (last 10)", body: `<table><tr><th>version</th><th>saved (UTC)</th><th>note</th><th></th><th></th></tr>${rows || '<tr><td colspan="5" class="muted">No saved versions.</td></tr>'}</table>` };
+      return {
+        title: "History",
+        lead: "The last 10 saved versions of your rules and settings. Restoring one saves it as a new version.",
+        body: table(["Version", "Saved (UTC)", "Change", "", ""], rows || empty(5, "Nothing saved yet.")),
+      };
     }
     case "/admin/config":
       return {
-        title: "Import / export",
-        body: `<p class="muted">Validated before saving. A new version is created, so you can roll back.</p>${f("config/import", `<textarea name="json" rows="24">${h(JSON.stringify(cfg, null, 2))}</textarea><br><button>Import</button>`)}`,
+        title: "Import and export",
+        lead: "This is your full configuration as JSON. Edit it and import to replace everything; it is checked first and saved as a new version.",
+        body: `<div class="panel">${f("config/import", `<div class="fields" style="max-width:none">${field("Configuration", `<textarea name="json" rows="24">${h(JSON.stringify(cfg, null, 2))}</textarea>`)}<div><button class="primary">Import</button></div></div>`)}</div>`,
       };
     default:
       return null;
